@@ -1,0 +1,401 @@
+"""Read-only Polymarket Data API v2 wallet monitor (Python 3.11+)."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import csv
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
+import hashlib
+import json
+import logging
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+LOG = logging.getLogger("monitor")
+DEFAULT_WALLET = "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3"
+
+
+class DataError(Exception):
+    """Incomplete or incompatible response: never advance the checkpoint."""
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def decimal(value):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise DataError("Invalid or missing numeric field") from exc
+    if not number.is_finite():
+        raise DataError("Non-finite numeric field")
+    return number
+
+
+def clean(value):
+    # Prevent terminal escape sequences and untrusted multi-line alert injection.
+    return "".join(c if c.isprintable() else " " for c in str(value))[:600]
+
+
+def market_url(row):
+    slug = row.get("event_slug")
+    if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+        return "https://polymarket.com/event/" + quote(slug, safe="")
+    return ""
+
+
+def validate_wallet(value):
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
+        raise ValueError("wallet must be an EVM address")
+    return value.lower()
+
+
+def load_config(path):
+    config = {
+        "wallet": DEFAULT_WALLET, "expected_name": "mo-money",
+        "poll_seconds": 10, "positions_seconds": 60, "overlap_seconds": 86400,
+        "page_size": 1000, "max_pages": 1000, "timeout_seconds": 20,
+        "min_trade_amount": 0, "keyword": "", "side": "ALL",
+        "database": "data/monitor.sqlite3",
+    }
+    if path:
+        supplied = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if not isinstance(supplied, dict) or set(supplied) - set(config):
+            raise ValueError("Unknown configuration keys")
+        config.update(supplied)
+    config["wallet"] = validate_wallet(config["wallet"])
+    for key in ("poll_seconds", "positions_seconds", "overlap_seconds", "page_size",
+                "max_pages", "timeout_seconds"):
+        if type(config[key]) is not int or config[key] < 1:
+            raise ValueError(key + " must be a positive integer")
+    if config["page_size"] > 1000:
+        raise ValueError("page_size cannot exceed 1000")
+    if config["side"] not in ("ALL", "BUY", "SELL"):
+        raise ValueError("side must be ALL, BUY or SELL")
+    if decimal(config["min_trade_amount"]) < 0:
+        raise ValueError("min_trade_amount cannot be negative")
+    for key in ("keyword", "expected_name", "database"):
+        if not isinstance(config[key], str) or not config[key]:
+            if key != "keyword":
+                raise ValueError(key + " must be a nonempty string")
+            if not isinstance(config[key], str):
+                raise ValueError("keyword must be a string")
+    return config
+
+
+class API:
+    def __init__(self, config, opener=urlopen, sleep=time.sleep):
+        self.config, self.opener, self.sleep = config, opener, sleep
+
+    def get(self, route, params, gamma=False):
+        base = "https://gamma-api.polymarket.com" if gamma else "https://data-api.polymarket.com"
+        request = Request(base + route + "?" + urlencode(params), headers={
+            "User-Agent": "Mozilla/5.0 (compatible; PolymarketWalletMonitor/0.1)",
+            "Accept": "application/json",
+        })
+        for attempt in range(4):
+            try:
+                with self.opener(request, timeout=self.config["timeout_seconds"]) as response:
+                    if response.geturl().split("/", 3)[2] != base.split("/")[2]:
+                        raise DataError("Unexpected redirect host")
+                    result = json.load(response)
+                if not isinstance(result, dict):
+                    raise DataError("Expected JSON object")
+                return result
+            except HTTPError as exc:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 3:
+                    raise DataError(f"HTTP {exc.code} from official API") from exc
+                delay = 2 ** attempt
+                retry = exc.headers.get("Retry-After")
+                if retry:
+                    try:
+                        delay = max(delay, float(retry))
+                    except ValueError:
+                        try:
+                            delay = max(delay, parsedate_to_datetime(retry).timestamp() - time.time())
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                self.sleep(delay)
+            except (URLError, TimeoutError, OSError) as exc:
+                if attempt == 3:
+                    raise DataError("Official API network request failed") from exc
+                self.sleep(2 ** attempt)
+            except (ValueError, UnicodeError) as exc:
+                raise DataError("Invalid JSON from official API") from exc
+        raise DataError("Request failed")
+
+    def verify(self):
+        profile = self.get("/public-profile", {"address": self.config["wallet"]}, gamma=True)
+        if str(profile.get("proxyWallet", "")).lower() != self.config["wallet"]:
+            raise DataError("Profile wallet mismatch")
+        if profile.get("name") != self.config["expected_name"]:
+            raise DataError("Profile name mismatch; review expected_name before monitoring")
+        return profile
+
+    def pages(self, route, params):
+        params = {**params, "limit": self.config["page_size"]}
+        seen = set()
+        for _ in range(self.config["max_pages"]):
+            page = self.get(route, params)
+            rows, paging = page.get("data"), page.get("pagination")
+            if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+                raise DataError("Invalid page rows")
+            if not isinstance(paging, dict) or type(paging.get("has_more")) is not bool:
+                raise DataError("Missing pagination contract")
+            cursor = paging.get("next_cursor")
+            if paging["has_more"] != bool(cursor):
+                raise DataError("Inconsistent pagination")
+            yield rows
+            if not paging["has_more"]:
+                return
+            if not isinstance(cursor, str) or cursor in seen or not rows:
+                raise DataError("Repeated cursor or empty intermediate page")
+            seen.add(cursor)
+            params = {**params, "cursor": cursor}
+        raise DataError("Page limit reached; no checkpoint advanced")
+
+
+class Store:
+    def __init__(self, path):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS activities(
+          id TEXT PRIMARY KEY, wallet TEXT NOT NULL, timestamp INTEGER NOT NULL,
+          discovered INTEGER NOT NULL, type TEXT NOT NULL, side TEXT NOT NULL,
+          token_id TEXT NOT NULL, condition_id TEXT NOT NULL, price TEXT,
+          size TEXT NOT NULL, amount TEXT NOT NULL, raw TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS activity_time ON activities(wallet,timestamp);
+        CREATE TABLE IF NOT EXISTS snapshots(
+          id INTEGER PRIMARY KEY, wallet TEXT NOT NULL, observed INTEGER NOT NULL,
+          raw TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS outbox(
+          id INTEGER PRIMARY KEY, event_key TEXT UNIQUE NOT NULL,
+          message TEXT NOT NULL, sent INTEGER, created INTEGER NOT NULL);
+        """)
+
+    def get(self, key):
+        row = self.db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set(self, key, value):
+        self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, str(value)))
+
+    def enqueue(self, key, message, now):
+        self.db.execute("INSERT OR IGNORE INTO outbox(event_key,message,created) VALUES(?,?,?)",
+                        (key, message, now))
+
+    def flush(self, emit=print):
+        # At-least-once: a crash between stdout and COMMIT can duplicate a message.
+        for row in self.db.execute("SELECT * FROM outbox WHERE sent IS NULL ORDER BY id").fetchall():
+            emit(row["message"], flush=True)
+            with self.db:
+                self.db.execute("UPDATE outbox SET sent=? WHERE id=?", (int(time.time()), row["id"]))
+
+    def close(self):
+        self.db.close()
+
+
+def event_identity(row):
+    # v2 Activity currently exposes no sequence/log id. Count identical economic
+    # rows within the complete fixed window, retaining multiplicity across pages.
+    fields = ("proxy_wallet", "transaction_hash", "timestamp", "condition_id",
+              "type", "token_id", "side", "outcome_index")
+    identity = {key: row.get(key) for key in fields}
+    identity["proxy_wallet"] = str(identity["proxy_wallet"]).lower()
+    for key in ("size", "usdc_size", "price"):
+        identity[key] = str(decimal(row.get(key)).normalize())
+    return hashlib.sha256(canonical(identity).encode()).hexdigest()
+
+
+class Monitor:
+    def __init__(self, config, store, api, clock=time.time):
+        self.c, self.store, self.api, self.clock = config, store, api, clock
+        self.wallet = config["wallet"]
+        self.prefix = self.wallet + ":"
+        if store.get(self.prefix + "started") is None:
+            with store.db:
+                store.set(self.prefix + "started", int(clock()))
+
+    def sync_activity(self):
+        end = int(self.clock())
+        started = int(self.store.get(self.prefix + "started"))
+        checkpoint = int(self.store.get(self.prefix + "checkpoint") or started)
+        if end < checkpoint:
+            raise DataError("System clock moved backwards")
+        start = max(started, checkpoint - self.c["overlap_seconds"])
+        params = {"user": self.wallet, "start": start, "end": end,
+                  "sort_by": "TIMESTAMP", "sort_direction": "ASC"}
+        counts = Counter()
+        # Transaction covers the entire cursor walk; failures roll everything back.
+        with self.store.db:
+            for rows in self.api.pages("/v2/activity", params):
+                discovered = int(self.clock())
+                for row in rows:
+                    if str(row.get("proxy_wallet", "")).lower() != self.wallet:
+                        raise DataError("Activity wallet mismatch")
+                    timestamp = row.get("timestamp")
+                    if type(timestamp) is not int or not start <= timestamp <= end:
+                        raise DataError("Activity timestamp outside requested window")
+                    if not isinstance(row.get("type"), str) or not row["type"]:
+                        raise DataError("Missing activity type")
+                    if row["type"] == "TRADE" and row.get("side") not in ("BUY", "SELL"):
+                        raise DataError("Invalid trade direction")
+                    base = event_identity(row)
+                    counts[base] += 1
+                    event_id = base + ":" + str(counts[base])
+                    size, amount, price = (str(decimal(row.get(k))) for k in ("size", "usdc_size", "price"))
+                    inserted = self.store.db.execute(
+                        "INSERT OR IGNORE INTO activities VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (event_id, self.wallet, timestamp, discovered, row["type"], row.get("side", ""),
+                         row.get("token_id", ""), row.get("condition_id", ""), price, size, amount, canonical(row)),
+                    ).rowcount
+                    if inserted and row["type"] == "TRADE" and self.matches(row):
+                        direction = "买入" if row["side"] == "BUY" else "卖出"
+                        message = (f"[新成交 {event_id[:12]}:{counts[base]}] {clean(self.c['expected_name'])} {direction}\n"
+                                   f"市场：{clean(row.get('title', ''))}\n结果：{clean(row.get('outcome', ''))}\n"
+                                   f"价格：{price} | 份额：{size} | 金额：{amount} USDC（API口径）\n"
+                                   f"成交：{datetime.fromtimestamp(timestamp, timezone.utc).isoformat()}\n"
+                                   f"发现：{datetime.fromtimestamp(discovered, timezone.utc).isoformat()} | 延迟：{discovered-timestamp}秒\n"
+                                   f"{market_url(row)}\n交易：{clean(row.get('transaction_hash', ''))}\n"
+                                   "公开成交提醒，不代表仍可按该价格成交。")
+                        self.store.enqueue("trade:" + event_id, message, discovered)
+            self.store.set(self.prefix + "checkpoint", end)
+
+    def matches(self, row):
+        return (decimal(row["usdc_size"]) >= decimal(self.c["min_trade_amount"])
+                and self.c["keyword"].casefold() in str(row.get("title", "")).casefold()
+                and (self.c["side"] == "ALL" or row["side"] == self.c["side"]))
+
+    def sync_positions(self):
+        now = int(self.clock())
+        current = {}
+        params = {"user": self.wallet, "status": "OPEN", "filter_type": "TOKENS",
+                  "filter_amount": 0, "include_archived": "true", "sort_by": "TOKENS"}
+        for rows in self.api.pages("/v2/positions", params):
+            for row in rows:
+                if str(row.get("proxy_wallet", "")).lower() != self.wallet:
+                    raise DataError("Position wallet mismatch")
+                token = row.get("token_id")
+                if not isinstance(token, str) or not token:
+                    raise DataError("Missing position token_id")
+                size = decimal(row.get("current_size"))
+                if size < 0:
+                    raise DataError("Negative holding")
+                if token in current:
+                    raise DataError("Duplicate position across pages; snapshot discarded")
+                current[token] = row
+        previous = self.store.db.execute(
+            "SELECT raw FROM snapshots WHERE wallet=? ORDER BY id DESC LIMIT 1", (self.wallet,)
+        ).fetchone()
+        with self.store.db:
+            snap_id = self.store.db.execute("INSERT INTO snapshots(wallet,observed,raw) VALUES(?,?,?)",
+                                           (self.wallet, now, canonical(current))).lastrowid
+            if previous:
+                old = json.loads(previous[0])
+                for token in sorted(old.keys() | current.keys()):
+                    before = decimal(old[token]["current_size"]) if token in old else Decimal(0)
+                    after = decimal(current[token]["current_size"]) if token in current else Decimal(0)
+                    if before == after:
+                        continue
+                    row = current.get(token) or old[token]
+                    change = "新建" if before == 0 else "增加" if after > before else "减少"
+                    if token not in current:
+                        change = "从接口持仓列表消失（原因待确认，不等同于卖出或余额归零）"
+                    after_text = str(after) if token in current else "未返回"
+                    message = (f"[持仓变化] {clean(self.c['expected_name'])} {change}\n"
+                               f"{clean(row.get('title', ''))} / {clean(row.get('outcome', ''))}\n"
+                               f"份额：{before} → {after_text}\n{market_url(row)}\n"
+                               "快照差异，可能受接口筛选、结算或同步延迟影响。")
+                    self.store.enqueue(f"position:{snap_id}:{token}", message, now)
+            self.store.set(self.prefix + "positions_at", now)
+
+    def cycle(self):
+        self.sync_activity()
+        last = int(self.store.get(self.prefix + "positions_at") or 0)
+        if int(self.clock()) - last >= self.c["positions_seconds"]:
+            self.sync_positions()
+        self.store.flush()
+
+
+def export_csv(store, filename):
+    def cell(value):
+        text = str(value)
+        if text.lstrip().startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")):
+            return "'" + text
+        return text
+    with open(filename, "w", encoding="utf-8-sig", newline="") as output:
+        writer = csv.writer(output)
+        columns = ["id", "wallet", "timestamp", "discovered", "type", "side", "token_id",
+                   "condition_id", "price", "size", "amount", "title", "outcome", "transaction_hash"]
+        writer.writerow(columns)
+        for row in store.db.execute("SELECT * FROM activities ORDER BY timestamp,id"):
+            raw = json.loads(row["raw"])
+            writer.writerow([cell(row[key] if key in row.keys() else raw.get(key, "")) for key in columns])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="JSON configuration file")
+    parser.add_argument("--once", action="store_true", help="one read-only sync, then exit")
+    parser.add_argument("--verify", action="store_true", help="verify profile, then exit")
+    parser.add_argument("--export", metavar="CSV", help="export saved activities without network access")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    store = None
+    try:
+        config = load_config(args.config)
+        if args.export:
+            store = Store(config["database"])
+            export_csv(store, args.export)
+            return 0
+        api = API(config)
+        profile = api.verify()
+        LOG.info("Profile verified: %s (%s)", clean(profile["name"]), config["wallet"])
+        if args.verify:
+            return 0
+        store = Store(config["database"])
+        monitor = Monitor(config, store, api)
+        if args.once:
+            monitor.cycle()
+            LOG.info("Read-only sync complete; historical trades are not replayed")
+            return 0
+        failures = 0
+        while True:
+            try:
+                monitor.cycle()
+                if failures:
+                    LOG.info("Monitoring recovered after %d failed cycles", failures)
+                failures = 0
+                time.sleep(config["poll_seconds"])
+            except DataError as exc:
+                failures += 1
+                if failures == 1 or failures % 10 == 0:
+                    LOG.error("Sync failed (%d): %s; failed stream checkpoint retained", failures, exc)
+                time.sleep(min(300, config["poll_seconds"] * 2 ** min(failures, 5)))
+    except KeyboardInterrupt:
+        LOG.info("Stopped; progress saved")
+        return 0
+    except (DataError, ValueError, OSError, sqlite3.Error) as exc:
+        LOG.error("Cannot continue: %s", exc)
+        return 1
+    finally:
+        if store:
+            store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

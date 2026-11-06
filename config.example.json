@@ -1,0 +1,14 @@
+{
+  "wallet": "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3",
+  "expected_name": "mo-money",
+  "poll_seconds": 10,
+  "positions_seconds": 60,
+  "overlap_seconds": 86400,
+  "page_size": 1000,
+  "max_pages": 1000,
+  "timeout_seconds": 20,
+  "min_trade_amount": 0,
+  "keyword": "",
+  "side": "ALL",
+  "database": "data/monitor.sqlite3"
+}
