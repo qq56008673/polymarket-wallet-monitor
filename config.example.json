@@ -13,5 +13,15 @@
   "database": "data/monitor.sqlite3",
   "notify_channels": ["console"],
   "timezone": "Asia/Shanghai",
-  "daily_report_time": "09:00"
+  "daily_report_time": "09:00",
+  "paper_account": "default",
+  "paper_initial_cash": 1000,
+  "paper_buy_amount": 10,
+  "paper_market_cap": 50,
+  "paper_total_cap": 1000,
+  "paper_max_price_gap": 0.02,
+  "paper_signal_ttl": 60,
+  "paper_quote_max_age": 15,
+  "paper_min_seconds_to_end": 30,
+  "paper_mark_seconds": 60
 }

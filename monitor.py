@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 from notifications import Channels, Dispatcher
 from reports import resolve_zone, schedule_report, time_text
+from paper import PaperEngine, PaperError, validate_config as validate_paper_config
 
 LOG = logging.getLogger("monitor")
 DEFAULT_WALLET = "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3"
@@ -71,12 +72,14 @@ def load_config(path):
         "notify_channels": ["console"], "timezone": "Asia/Shanghai",
         "daily_report_time": "09:00",
     }
+    validate_paper_config(config)
     if path:
         supplied = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         if not isinstance(supplied, dict) or set(supplied) - set(config):
             raise ValueError("Unknown configuration keys")
         config.update(supplied)
     config["wallet"] = validate_wallet(config["wallet"])
+    validate_paper_config(config)
     for key in ("poll_seconds", "positions_seconds", "overlap_seconds", "page_size",
                 "max_pages", "timeout_seconds"):
         if type(config[key]) is not int or config[key] < 1:
@@ -237,11 +240,12 @@ def event_identity(row):
 
 
 class Monitor:
-    def __init__(self, config, store, api, clock=time.time, dispatcher=None):
+    def __init__(self, config, store, api, clock=time.time, dispatcher=None, paper=None):
         self.c, self.store, self.api, self.clock = config, store, api, clock
         self.wallet = config["wallet"]
         self.prefix = self.wallet + ":"
         self.dispatcher = dispatcher or Dispatcher(store, config, clock=clock)
+        self.paper = paper
         if store.get(self.prefix + "started") is None:
             with store.db:
                 store.set(self.prefix + "started", int(clock()))
@@ -378,6 +382,8 @@ class Monitor:
                 self.health("positions", exc)
             else:
                 self.health("positions", None)
+        if self.paper:
+            self.paper.cycle()
         schedule_report(self.store, self.c, int(self.clock()))
         self.dispatcher.flush()
         if errors:
@@ -406,16 +412,32 @@ def main():
             stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="JSON configuration file")
+    parser.add_argument("--paper", action="store_true", help="enable forward-only virtual copy trading; never submits orders")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="one read-only sync, then exit")
     mode.add_argument("--verify", action="store_true", help="verify profile, then exit")
     mode.add_argument("--export", metavar="CSV", help="export saved activities without network access")
     mode.add_argument("--notify-test", action="store_true", help="send one test message to configured channels")
+    mode.add_argument("--paper-status", action="store_true", help="show saved virtual account without network requests")
+    mode.add_argument("--paper-report", metavar="JSON", help="export virtual account audit data without network requests")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = None
     try:
         config = load_config(args.config)
+        if args.paper_status or args.paper_report:
+            store = Store(config["database"])
+            paper = PaperEngine(store, config)
+            print(paper.summary())
+            if args.paper_report:
+                account = paper.account()
+                data = {"account": dict(account) if account else None,
+                        "events": [dict(r) for r in store.db.execute("SELECT * FROM paper_events WHERE account=? ORDER BY created,source_row", (paper.name,))],
+                        "fills": [dict(r) for r in store.db.execute("SELECT * FROM paper_fills WHERE account=?", (paper.name,))],
+                        "positions": [dict(r) for r in store.db.execute("SELECT * FROM paper_positions WHERE account=?", (paper.name,))],
+                        "marks": [dict(r) for r in store.db.execute("SELECT * FROM paper_marks WHERE account=? ORDER BY id", (paper.name,))]}
+                Path(args.paper_report).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            return 0
         if args.export:
             store = Store(config["database"])
             export_csv(store, args.export)
@@ -437,12 +459,18 @@ def main():
         channels = Channels(config)
         store = Store(config["database"])
         dispatcher = Dispatcher(store, config, channels=channels)
-        monitor = Monitor(config, store, api, dispatcher=dispatcher)
+        paper = PaperEngine(store, config) if args.paper else None
+        if paper:
+            paper.initialize(api)
+            print(paper.summary())
+        monitor = Monitor(config, store, api, dispatcher=dispatcher, paper=paper)
         if args.once:
             monitor.cycle()
             if dispatcher.pending():
                 LOG.warning("Notifications remain pending; run continuously to retry")
             LOG.info("Read-only sync complete; historical trades are not replayed")
+            if paper:
+                print(paper.summary())
             return 1 if dispatcher.pending() else 0
         failures = 0
         while True:
@@ -460,7 +488,7 @@ def main():
     except KeyboardInterrupt:
         LOG.info("Stopped; progress saved")
         return 0
-    except (DataError, ValueError, OSError, sqlite3.Error) as exc:
+    except (DataError, PaperError, ValueError, OSError, sqlite3.Error) as exc:
         LOG.error("Cannot continue: %s", exc)
         return 1
     finally:
