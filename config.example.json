@@ -10,5 +10,8 @@
   "min_trade_amount": 0,
   "keyword": "",
   "side": "ALL",
-  "database": "data/monitor.sqlite3"
+  "database": "data/monitor.sqlite3",
+  "notify_channels": ["console"],
+  "timezone": "Asia/Shanghai",
+  "daily_report_time": "09:00"
 }

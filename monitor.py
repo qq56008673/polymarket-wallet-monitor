@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
-from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -18,6 +17,9 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+from notifications import Channels, Dispatcher
+from reports import resolve_zone, schedule_report, time_text
 
 LOG = logging.getLogger("monitor")
 DEFAULT_WALLET = "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3"
@@ -66,6 +68,8 @@ def load_config(path):
         "page_size": 1000, "max_pages": 1000, "timeout_seconds": 20,
         "min_trade_amount": 0, "keyword": "", "side": "ALL",
         "database": "data/monitor.sqlite3",
+        "notify_channels": ["console"], "timezone": "Asia/Shanghai",
+        "daily_report_time": "09:00",
     }
     if path:
         supplied = json.loads(Path(path).read_text(encoding="utf-8-sig"))
@@ -81,6 +85,17 @@ def load_config(path):
         raise ValueError("page_size cannot exceed 1000")
     if config["side"] not in ("ALL", "BUY", "SELL"):
         raise ValueError("side must be ALL, BUY or SELL")
+    channels = config["notify_channels"]
+    if (not isinstance(channels, list) or not channels
+            or any(not isinstance(x, str) or x not in ("console", "telegram", "webhook") for x in channels)
+            or len(set(channels)) != len(channels)):
+        raise ValueError("notify_channels must be a nonempty list of unique console/telegram/webhook names")
+    if not isinstance(config["timezone"], str):
+        raise ValueError("timezone must be a string")
+    resolve_zone(config["timezone"])
+    report_time = config["daily_report_time"]
+    if not isinstance(report_time, str) or (report_time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", report_time)):
+        raise ValueError("daily_report_time must be HH:MM or empty to disable")
     if decimal(config["min_trade_amount"]) < 0:
         raise ValueError("min_trade_amount cannot be negative")
     for key in ("keyword", "expected_name", "database"):
@@ -222,10 +237,11 @@ def event_identity(row):
 
 
 class Monitor:
-    def __init__(self, config, store, api, clock=time.time):
+    def __init__(self, config, store, api, clock=time.time, dispatcher=None):
         self.c, self.store, self.api, self.clock = config, store, api, clock
         self.wallet = config["wallet"]
         self.prefix = self.wallet + ":"
+        self.dispatcher = dispatcher or Dispatcher(store, config, clock=clock)
         if store.get(self.prefix + "started") is None:
             with store.db:
                 store.set(self.prefix + "started", int(clock()))
@@ -268,8 +284,8 @@ class Monitor:
                         message = (f"[新成交 {event_id[:12]}:{counts[base]}] {clean(self.c['expected_name'])} {direction}\n"
                                    f"市场：{clean(row.get('title', ''))}\n结果：{clean(row.get('outcome', ''))}\n"
                                    f"价格：{price} | 份额：{size} | 金额：{amount} USDC（API口径）\n"
-                                   f"成交：{datetime.fromtimestamp(timestamp, timezone.utc).isoformat()}\n"
-                                   f"发现：{datetime.fromtimestamp(discovered, timezone.utc).isoformat()} | 延迟：{discovered-timestamp}秒\n"
+                                   f"成交：{time_text(timestamp, self.c['timezone'])}\n"
+                                   f"发现：{time_text(discovered, self.c['timezone'])} | 延迟：{discovered-timestamp}秒\n"
                                    f"{market_url(row)}\n交易：{clean(row.get('transaction_hash', ''))}\n"
                                    "公开成交提醒，不代表仍可按该价格成交。")
                         self.store.enqueue("trade:" + event_id, message, discovered)
@@ -323,12 +339,49 @@ class Monitor:
                     self.store.enqueue(f"position:{snap_id}:{token}", message, now)
             self.store.set(self.prefix + "positions_at", now)
 
+    def health(self, stream, error):
+        key = self.prefix + stream + ":"
+        now = int(self.clock())
+        failures = int(self.store.get(key + "failures") or 0)
+        outage = int(self.store.get(key + "outage") or 0)
+        with self.store.db:
+            if error:
+                failures += 1
+                if failures == 3:
+                    outage += 1
+                    self.store.set(key + "outage", outage)
+                    self.store.enqueue(f"{key}fault:{outage}",
+                                       f"[监控异常] {clean(self.c['expected_name'])} {stream} 连续失败 3 次。\n"
+                                       "已保留进度，自动重试；不是无交易状态。", now)
+            else:
+                if failures >= 3:
+                    self.store.enqueue(f"{key}recovery:{outage}",
+                                       f"[监控恢复] {clean(self.c['expected_name'])} {stream} 已恢复同步。", now)
+                failures = 0
+            self.store.set(key + "failures", failures)
+
     def cycle(self):
-        self.sync_activity()
+        errors = []
+        try:
+            self.sync_activity()
+        except DataError as exc:
+            errors.append(exc)
+            self.health("activity", exc)
+        else:
+            self.health("activity", None)
         last = int(self.store.get(self.prefix + "positions_at") or 0)
         if int(self.clock()) - last >= self.c["positions_seconds"]:
-            self.sync_positions()
-        self.store.flush()
+            try:
+                self.sync_positions()
+            except DataError as exc:
+                errors.append(exc)
+                self.health("positions", exc)
+            else:
+                self.health("positions", None)
+        schedule_report(self.store, self.c, int(self.clock()))
+        self.dispatcher.flush()
+        if errors:
+            raise DataError("; ".join(str(exc) for exc in errors))
 
 
 def export_csv(store, filename):
@@ -348,11 +401,16 @@ def export_csv(store, filename):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="JSON configuration file")
-    parser.add_argument("--once", action="store_true", help="one read-only sync, then exit")
-    parser.add_argument("--verify", action="store_true", help="verify profile, then exit")
-    parser.add_argument("--export", metavar="CSV", help="export saved activities without network access")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="one read-only sync, then exit")
+    mode.add_argument("--verify", action="store_true", help="verify profile, then exit")
+    mode.add_argument("--export", metavar="CSV", help="export saved activities without network access")
+    mode.add_argument("--notify-test", action="store_true", help="send one test message to configured channels")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = None
@@ -362,17 +420,30 @@ def main():
             store = Store(config["database"])
             export_csv(store, args.export)
             return 0
+        if args.notify_test:
+            channels = Channels(config)
+            store = Store(config["database"])
+            test_key = "notification-test:" + str(time.time_ns())
+            with store.db:
+                store.enqueue(test_key, "[通知测试] 钱包监控通知配置可用。", int(time.time()))
+            dispatcher = Dispatcher(store, config, channels=channels)
+            dispatcher.flush(event_key=test_key)
+            return 1 if dispatcher.pending(test_key) else 0
         api = API(config)
         profile = api.verify()
         LOG.info("Profile verified: %s (%s)", clean(profile["name"]), config["wallet"])
         if args.verify:
             return 0
+        channels = Channels(config)
         store = Store(config["database"])
-        monitor = Monitor(config, store, api)
+        dispatcher = Dispatcher(store, config, channels=channels)
+        monitor = Monitor(config, store, api, dispatcher=dispatcher)
         if args.once:
             monitor.cycle()
+            if dispatcher.pending():
+                LOG.warning("Notifications remain pending; run continuously to retry")
             LOG.info("Read-only sync complete; historical trades are not replayed")
-            return 0
+            return 1 if dispatcher.pending() else 0
         failures = 0
         while True:
             try:
