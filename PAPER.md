@@ -53,6 +53,7 @@ python monitor.py --config config.json --paper-report paper-report.json
 | `paper_account` | `default` | 本地模拟场景名 |
 | `paper_initial_cash` | 1000 | 虚拟本金，API 使用的 USDC 计价口径 |
 | `paper_buy_amount` | 10 | 每个目标买入成交最多支出 10，包含模拟费用 |
+| `paper_mirror_size` | false | 为 true 时，买入预算改为目标该笔 `usdc_size`，仍受现金、单市场和总仓上限约束 |
 | `paper_market_cap` | 50 | 同一市场所有结果当前持仓成本合计上限，含买入费用 |
 | `paper_total_cap` | 1000 | 全部持仓当前成本上限，另受可用现金限制 |
 | `paper_max_price_gap` | 0.02 | 相对目标成交价最多接受 2 美分的不利偏差，非 2% |
@@ -93,7 +94,9 @@ python monitor.py --config config.json --paper-report paper-report.json
 - 采用官方市场 `feeSchedule`，目前支持指数为 1 的 taker 费用模型：份额 × 费率 × 价格 × (1 − 价格)。明确无费用的市场使用零费率；费用未知或模型不支持则跳过。
 - 每个模拟盘口档位的费用按 5 位小数四舍五入，买入费用计入成本、卖出费用扣除所得。真实逐笔撮合及舍入可能不同。
 - 不假设自己享有目标的费率等级、返佣或奖励；不计这些收入，也未计链上兑换/赎回、桥接、网络等成本。
-- 只有官方 `/v2/resolutions` 返回 `resolved`、最终二元 payout 和结算时间时，才记入虚拟回款。不会用“当前价格接近 1”判断获胜。
+- 活动接口打开时，优先用官方 `/v2/resolutions`。只有返回 `resolved`、最终二元 payout 和结算时间时才记入虚拟回款。
+- 活动接口关闭（默认）或 resolutions 请求失败时，改看 Gamma 市场：`umaResolutionStatus` 必须是 `resolved`，市场已 `closed`，两个结果价格恰好是 0 和 1，并且有 `closedTime` 或 `umaEndDate`。不满足时不结算，也不会把“价格接近 1”当成获胜。
+- 活动接口关闭时，启动模拟不再请求持仓列表，目标库存从之后的新成交累计。更早的目标持仓未知，对应卖出会跳过。
 - 官方最终回款在查询发现时一次性进入虚拟现金，不模拟真实领取交易、等待或燃气费用。
 - 未实现盈亏采用订单簿买盘深度可卖出价值，扣除估计卖出费用，不使用最后成交价或中间价。
 - 若盘口不足、报价过期或接口失败，完整净值与未实现盈亏显示未知，只显示已知可回收金额下界；不会把缺价当成亏光或按成本填补。

@@ -55,7 +55,7 @@ def daily_report(store, config, day, now):
     lines = [f"[每日汇总] {safe_text(config['expected_name'])} {day.isoformat()}",
              f"统计时区：{config['timezone']}", f"数据覆盖：{coverage}",
              f"成交 {len(trades)} 笔 | 活跃市场 {len(markets)} 个 | 全部活动 {len(rows)} 条",
-             f"买入 {buy:.2f} / 卖出 {sell:.2f} USDC（API口径，均非盈利）"]
+             f"买入 {buy:.2f} / 卖出 {sell:.2f} USDC（已采集口径，均非盈利）"]
     if delays:
         lines.append(f"发现延迟：平均 {sum(delays)/len(delays):.1f} 秒，最大 {max(delays)} 秒")
     for market, count in markets.most_common(5):
@@ -71,7 +71,7 @@ def daily_report(store, config, day, now):
         for row in sorted(positions.values(), key=holding_value, reverse=True)[:5]:
             lines.append(f"持仓：{safe_text(row.get('title', ''))} / {safe_text(row.get('outcome', ''))} "
                          f"{row['current_size']} 份")
-    for stream in ("activity", "positions"):
+    for stream in ("activity", "positions", "chain"):
         failed = int(store.get(prefix + stream + ":failures") or 0)
         if failed:
             lines.append(f"服务状态：{stream} 连续失败 {failed} 次，等待恢复")
@@ -99,8 +99,12 @@ def schedule_report(store, config, now):
     if day > latest:
         return
     end = int(datetime.combine(day + timedelta(days=1), datetime.min.time(), zone).timestamp())
-    checkpoint = int(store.get(prefix + "checkpoint") or 0)
-    if checkpoint < end - 1:
+    activity_at = int(store.get(prefix + "checkpoint") or 0)
+    chain_at = int(store.get(prefix + "chain_time") or 0)
+    # Activity polling uses its own cursor. Chain-only mode has no activity cursor,
+    # so the scanned block timestamp is enough to know the day was observed.
+    coverage_at = activity_at if config.get("api_enabled", False) else max(activity_at, chain_at)
+    if coverage_at < end - 1:
         return  # Do not label an unscanned day as complete.
     with store.db:
         store.enqueue(prefix + "daily:" + config["timezone"] + ":" + day.isoformat(),

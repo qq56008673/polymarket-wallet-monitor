@@ -2,9 +2,9 @@
 
 监控 Polymarket 用户 **mo-money** 的公开交易活动与持仓变化，发现新交易后发送提醒，并保存历史记录。
 
-> **项目状态：模拟跟单已实现。** 支持实时虚拟跟单、盘口深度与费用、按比例减仓、官方结果结算、虚拟净值及审计导出；保留账户核验、活动采集、持仓快照、SQLite、多渠道通知、日报与恢复功能。模拟测试见 [PAPER.md](PAPER.md)。完整使用方式和限制见 [RUNNING.md](RUNNING.md)。下文保留完整功能规划，未列入已实现范围的功能仍待开发。
+> **项目状态：链上监控为默认路径，模拟跟单已实现。** 默认每约 2 秒轮询 Polygon 上 CTF / NegRisk 交易所的 `OrderFilled` 日志（V1 与 V2），并用多节点健康检查自动切换。Data API 的活动与持仓轮询保留为可选项，默认关闭。模拟跟单支持按目标 USDC 金额镜像、在活动接口不可用时用 Gamma 市场结果结算。Binance Wallet 的 PREDICT_FUN 报价模块默认关闭，见 [BINANCE.md](BINANCE.md)。模拟测试见 [PAPER.md](PAPER.md)。完整使用方式和限制见 [RUNNING.md](RUNNING.md)。下文保留完整功能规划，未列入已实现范围的功能仍待开发。
 >
-> 本项目仅提供监控、分析与模拟交易，不连接交易钱包、不要求私钥、不自动下单。
+> 默认路径不连接交易钱包、不读取私钥、不发送真实订单。Binance 实盘下单必须同时打开 `binance_enabled` 与 `binance_live_orders`，并受单笔和单日亏损上限约束；密钥只来自环境变量。
 
 ## 快速启动
 
@@ -18,7 +18,7 @@ python monitor.py
 
 按 Ctrl+C 停止。首次启动不回放旧成交，重启使用原数据库恢复。默认使用控制台提醒；Telegram 和 Webhook 需在本机配置环境变量后启用。默认每天北京时间 09:00 汇总前一天数据，需程序持续运行。多钱包、网页面板和大额累计提醒仍待实现。
 
-验证结果：54 项自动测试通过；独立虚拟账户已在真实公开数据下产生模拟成交及跳过记录。Telegram / Webhook 使用隔离测试验证，尚未使用真实凭证发送；未做长期运行验证。
+验证结果：80 项自动测试通过，覆盖链上解码、RPC 故障切换与区块游标、Gamma 结算，以及 Binance 盘口报价和实盘闸门。独立虚拟账户已在真实公开数据下产生模拟成交及跳过记录。Telegram / Webhook 使用隔离测试验证，尚未使用真实凭证发送；未做长期运行验证。
 
 ## 先测试模拟跟单
 
@@ -112,18 +112,21 @@ python monitor.py --paper-report paper-report.json
 
 ## 数据来源
 
-优先使用 Polymarket 官方公开接口：
+默认使用 Polygon 链上 `OrderFilled` 日志，而不是 Data API 活动轮询：
 
-- 官方文档：https://docs.polymarket.com/
-- Data API：https://data-api.polymarket.com/v2/docs
+- V1 CTF `0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E`，NegRisk `0xC5d563A36AE78145C45a50134d48A1215220f80a`
+- V2 CTF `0xE111180000d2663C0091e4f400237545B87B996B`，NegRisk `0xe2222d279d744050d28e00520010520000310F59`
+- 默认 RPC：`polygon-bor-rpc.publicnode.com`、`polygon.drpc.org`、`polygon.gateway.tenderly.co`、`polygon.rpc.thirdweb.com`
+- 市场标题仍用 Gamma `clob_token_ids` 查询补全
 
-实现前核实当前接口路径、字段、分页及限流规则。用户名解析、成交、活动和持仓分别使用对应接口。本文的接口链接为实现参考，不是已完成的兼容性验证。
+Data API v2（https://data-api.polymarket.com/v2/docs）只在 `api_enabled` 为 true 时轮询活动和持仓。用户名核验仍走 Gamma 公开资料。
 
-公开数据可能延迟或缺失，本项目不承诺即时发现所有交易。
+公开数据可能延迟或缺失，本项目不承诺即时发现所有交易。链上扫描在节点切换时保留区块游标，并用成交指纹去重，避免漏计或双计。
 
 ## 同步与可靠性
 
-- 默认每 10 秒查询新活动，可配置；依据接口限流调整，不承诺固定端到端延迟。
+- 默认每 2 秒向当前健康的 Polygon 节点查询新日志，可配置；节点报错、超时或落后链顶超过 `chain_max_lag` 个块时切换到更新的节点。单次请求跨度不超过 `chain_max_span`，缺口分批补齐，不跳过中间区块。
+- Data API 活动轮询默认关闭。打开后仍按 `poll_seconds`（默认 10 秒）运行，并与链上成交去重。
 - 首次启动建立监控起点，默认不将历史交易作为新交易发送。
 - 历史导入采用独立模式，并标记为历史数据。
 - 使用分页和重叠查询补齐迟到数据，不能只读取最新一页。
@@ -140,8 +143,13 @@ python monitor.py --paper-report paper-report.json
 | 配置 | 默认值或用途 |
 | --- | --- |
 | TARGET_WALLET | 核验后的钱包地址 |
-| POLL_INTERVAL_SECONDS | 10 |
-| POSITION_SYNC_SECONDS | 60 |
+| `chain_enabled` | true，链上监听 |
+| `api_enabled` | false，Data API 活动/持仓轮询 |
+| `chain_poll_seconds` | 2 |
+| `chain_rpc_urls` | 至少两个，默认四个公共 Polygon RPC |
+| `chain_max_lag` | 4，落后链顶超过该块数则切换 |
+| POLL_INTERVAL_SECONDS | 10，仅活动接口打开时使用 |
+| POSITION_SYNC_SECONDS | 60，仅活动接口打开时使用 |
 | MIN_TRADE_AMOUNT | 0，保留全部成交提醒 |
 | TIMEZONE | Asia/Shanghai |
 | NOTIFY_CHANNELS | 默认控制台，可选 Telegram 或 Webhook |
@@ -152,8 +160,8 @@ Telegram Token、Webhook 地址等通过本地环境变量或秘密配置提供�
 
 ## 安全边界
 
-- 不读取私钥、助记词或交易凭证，不请求签名或代币授权。
-- 不托管资金，不执行真实交易。
+- 不读取私钥或助记词。Binance 实盘只在显式开关下读取环境变量中的 API Key，密钥不入库、不进日志。
+- 不托管资金。默认不发送真实订单；实盘路径必须打开 `binance_live_orders`，并受单笔和单日亏损上限约束，见 [BINANCE.md](BINANCE.md)。
 - 市场标题、描述及外部链接均视为不可信输入，通知内容进行转义。
 - 市场链接仅使用经过校验的官方域名，不访问活动内容任意指定的网址。
 - Webhook 只能由管理者配置，限制协议和目标地址，防止访问内部网络或云元数据服务。
@@ -259,4 +267,4 @@ Telegram Token、Webhook 地址等通过本地环境变量或秘密配置提供�
 4. 网页面板与大额提醒。
 5. 实时模拟跟单与表现分析。
 
-自动实盘跟单不属于本项目范围。运行命令、配置与已知限制见 [RUNNING.md](RUNNING.md)。
+Binance PREDICT_FUN 的报价与带限额的实盘闸门见 [BINANCE.md](BINANCE.md)。运行命令、配置与已知限制见 [RUNNING.md](RUNNING.md)。

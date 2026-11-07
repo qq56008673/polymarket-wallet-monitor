@@ -273,6 +273,47 @@ class PaperTests(unittest.TestCase):
         self.assertEqual(self.last()["reason"], "book_identity_mismatch")
         self.assertEqual(number(self.engine.account()["cash"]), 1000)
 
+    def test_mirror_size_spends_the_target_usdc_amount(self):
+        self.c["paper_mirror_size"] = True
+        self.book(asks=[{"price": ".5", "size": "1000"}])
+        self.add(size=50, usdc_size=25, price=.5)
+        spent = 1000 - number(self.engine.account()["cash"])
+        self.assertGreater(spent, 20)
+        self.assertLessEqual(spent, 25)
+
+    def test_gamma_settlement_when_resolution_api_is_down(self):
+        self.add()
+        cash = number(self.engine.account()["cash"])
+        quantity = number(self.engine.position("1")["quantity"])
+        self.api.meta.update({
+            "closed": True,
+            "umaResolutionStatus": "resolved",
+            "outcomePrices": '["1", "0"]',
+            "closedTime": "2026-11-07T00:00:00Z",
+        })
+
+        def down(conditions):
+            raise PaperError("public_api_unavailable")
+
+        self.api.resolutions = down
+        self.engine.settle()
+        self.assertEqual(self.engine.open_positions(), [])
+        self.assertEqual(number(self.engine.account()["cash"]), cash + quantity)
+        reason = self.store.db.execute(
+            "SELECT reason FROM paper_events WHERE reason='gamma_final_payout'"
+        ).fetchone()
+        self.assertIsNotNone(reason)
+
+    def test_unresolved_gamma_does_not_invent_payout_when_resolution_api_is_down(self):
+        self.add()
+
+        def down(conditions):
+            raise PaperError("public_api_unavailable")
+
+        self.api.resolutions = down
+        self.engine.settle()
+        self.assertEqual(len(self.engine.open_positions()), 1)
+
     def test_split_merge_update_target_both_sides(self):
         self.add()
         self.add(token_id="2", outcome_index=1)

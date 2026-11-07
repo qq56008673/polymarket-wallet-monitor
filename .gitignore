@@ -5,4 +5,5 @@ data/
 *.sqlite3*
 config.json
 .env
+.env.runtime
 exports/

@@ -221,6 +221,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("监控恢复", messages[1])
 
     def test_activity_failure_does_not_block_position_sync_or_delivery(self):
+        # Activity polling is off unless the operator turns it back on.
+        self.monitor.c["api_enabled"] = True
         def fail():
             raise DataError("offline")
         self.monitor.sync_activity = fail

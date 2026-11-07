@@ -10,6 +10,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from chain import trade_dedupe_key
+
 ZERO = Decimal(0)
 ONE = Decimal(1)
 SHARE_UNIT = Decimal("0.000001")
@@ -43,8 +45,10 @@ def validate_config(config):
                 "paper_buy_amount": 10, "paper_market_cap": 50,
                 "paper_total_cap": 1000, "paper_max_price_gap": .02,
                 "paper_signal_ttl": 60, "paper_quote_max_age": 15,
-                "paper_min_seconds_to_end": 30, "paper_mark_seconds": 60}
+                "paper_min_seconds_to_end": 30, "paper_mark_seconds": 60, "paper_mirror_size": False}
     config.update({key: value for key, value in defaults.items() if key not in config})
+    if type(config["paper_mirror_size"]) is not bool:
+        raise ValueError("paper_mirror_size must be boolean")
     if not isinstance(config["paper_account"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", config["paper_account"]):
         raise ValueError("paper_account must contain 1-64 letters, numbers, underscores or hyphens")
     for key in ("paper_initial_cash", "paper_buy_amount", "paper_market_cap", "paper_total_cap"):
@@ -133,6 +137,52 @@ def fee(quantity, price, rate):
     return (quantity * rate * price * (ONE - price)).quantize(FEE_UNIT, rounding=ROUND_HALF_UP)
 
 
+def resolution_from_gamma(market, condition):
+    """Binary payout from Gamma market metadata, without the data-api activity feed.
+
+    Only an explicit resolved status, a closed market, and outcome prices that are
+    exactly 0 and 1 are accepted. Anything softer returns None.
+    """
+    if not isinstance(market, dict) or market.get("umaResolutionStatus") != "resolved" or market.get("closed") is not True:
+        return None
+    if str(market.get("conditionId", "")).lower() != str(condition).lower():
+        return None
+    raw = market.get("outcomePrices")
+    try:
+        prices = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(prices, list) or len(prices) != 2:
+            return None
+        nums = [number(price) for price in prices]
+    except (PaperError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if any(price not in (ZERO, ONE) for price in nums) or sum(nums, ZERO) != ONE:
+        return None
+    resolved_at = market.get("closedTime") or market.get("umaEndDate")
+    if not isinstance(resolved_at, str) or not resolved_at:
+        return None
+    return {
+        "condition_id": condition,
+        "status": "resolved",
+        "payouts": [int(price * 1000000) for price in nums],
+        "resolved_at": resolved_at,
+        "source": "gamma",
+    }
+
+
+def normalize_resolution(resolution, allowed):
+    if not isinstance(resolution, dict) or resolution.get("status") != "resolved":
+        return None
+    condition, payouts = resolution.get("condition_id"), resolution.get("payouts")
+    allowed_map = {item.lower(): item for item in allowed}
+    if not isinstance(condition, str) or condition.lower() not in allowed_map:
+        return None
+    if (not isinstance(payouts, list) or len(payouts) != 2
+            or not all(type(payout) is int and 0 <= payout <= 1000000 for payout in payouts)
+            or sum(payouts) != 1000000 or not resolution.get("resolved_at")):
+        return None
+    return {**resolution, "condition_id": allowed_map[condition.lower()]}
+
+
 def book_levels(book, side, token, condition, now, max_age):
     if str(book.get("asset_id")) != token or str(book.get("market", "")).lower() != condition.lower():
         raise PaperError("book_identity_mismatch")
@@ -204,16 +254,19 @@ class PaperEngine:
         if self.account():
             return
         baseline = {}
-        for page in data_api.pages("/v2/positions", {"user": self.c["wallet"], "status": "OPEN",
-                               "filter_type": "TOKENS", "filter_amount": 0, "include_archived": "true"}):
-            for row in page:
-                token = row.get("token_id")
-                if str(row.get("proxy_wallet", "")).lower() != self.c["wallet"] or not token or token in baseline:
-                    raise PaperError("target_baseline_invalid")
-                quantity = number(row.get("current_size"))
-                if quantity < 0:
-                    raise PaperError("target_baseline_invalid")
-                baseline[token] = (row["condition_id"], str(quantity))
+        # Chain-only mode does not poll the data API. Target inventory then starts
+        # empty and is updated from later fills; settlement uses Gamma metadata.
+        if self.c.get("api_enabled", False) and data_api is not None:
+            for page in data_api.pages("/v2/positions", {"user": self.c["wallet"], "status": "OPEN",
+                                   "filter_type": "TOKENS", "filter_amount": 0, "include_archived": "true"}):
+                for row in page:
+                    token = row.get("token_id")
+                    if str(row.get("proxy_wallet", "")).lower() != self.c["wallet"] or not token or token in baseline:
+                        raise PaperError("target_baseline_invalid")
+                    quantity = number(row.get("current_size"))
+                    if quantity < 0:
+                        raise PaperError("target_baseline_invalid")
+                    baseline[token] = (row["condition_id"], str(quantity))
         now = int(self.clock())
         last = self.db.execute("SELECT COALESCE(max(rowid),0) FROM activities").fetchone()[0]
         initial = str(number(self.c["paper_initial_cash"]))
@@ -295,11 +348,20 @@ class PaperEngine:
             if stored["timestamp"] < account["started"]:
                 status, reason = "IGNORED", "before_paper_start"
             elif row["type"] == "TRADE":
-                try:
-                    plan = self.plan(row, details)
-                    status, reason = plan["status"], plan["reason"]
-                except PaperError as exc:
-                    status, reason = "SKIPPED", str(exc)
+                dedupe = trade_dedupe_key(row.get("transaction_hash", ""), row.get("token_id", ""),
+                                          row.get("side", ""), row.get("size"))
+                details["dedupe_key"] = dedupe
+                already = self.db.execute(
+                    "SELECT papered FROM trade_keys WHERE dedupe_key=?", (dedupe,)
+                ).fetchone()
+                if already and already["papered"]:
+                    status, reason = "IGNORED", "duplicate_source"
+                else:
+                    try:
+                        plan = self.plan(row, details)
+                        status, reason = plan["status"], plan["reason"]
+                    except PaperError as exc:
+                        status, reason = "SKIPPED", str(exc)
             # One atomic ledger update per signal: funds, positions, audit and cursor.
             with self.db:
                 if self.db.execute("SELECT 1 FROM paper_events WHERE account=? AND event_id=?", (self.name, event_id)).fetchone():
@@ -309,6 +371,15 @@ class PaperEngine:
                     self.adjust_target(row)
                 if plan:
                     self.apply_fill(event_id, row, plan, details)
+                if row["type"] == "TRADE" and reason != "before_paper_start":
+                    dedupe = details.get("dedupe_key") or trade_dedupe_key(
+                        row.get("transaction_hash", ""), row.get("token_id", ""),
+                        row.get("side", ""), row.get("size"))
+                    self.db.execute(
+                        "INSERT INTO trade_keys(dedupe_key, source, activity_id, papered, created) "
+                        "VALUES(?,?,?,1,?) ON CONFLICT(dedupe_key) DO UPDATE SET papered=1",
+                        (dedupe, row.get("source") or "api", event_id, int(self.clock())),
+                    )
                 if row["type"] == "TRADE" and status != "IGNORED":
                     self.record(event_id, stored["source_row"], status, reason, details)
                 else:
@@ -378,11 +449,12 @@ class PaperEngine:
             market_cost = sum((number(r[0]) for r in self.db.execute("SELECT cost FROM paper_positions WHERE account=? AND condition_id=?",
                                                                  (self.name, condition))), ZERO)
             total_cost = sum((number(r[0]) for r in self.db.execute("SELECT cost FROM paper_positions WHERE account=?", (self.name,))), ZERO)
-            budget = min(number(self.c["paper_buy_amount"]), number(account["cash"]),
+            want = number(row["usdc_size"]) if self.c.get("paper_mirror_size") else number(self.c["paper_buy_amount"])
+            budget = min(want, number(account["cash"]),
                          number(self.c["paper_market_cap"]) - market_cost, number(self.c["paper_total_cap"]) - total_cost)
             if budget <= 0:
                 raise PaperError("cash_or_exposure_limit")
-            details["requested_budget"] = number(self.c["paper_buy_amount"])
+            details["requested_budget"] = want
             details["available_budget"] = budget
         else:
             details["requested_quantity"] = requested_shares
@@ -419,7 +491,7 @@ class PaperEngine:
         minimum = number(book.get("min_order_size"))
         if minimum <= 0 or quantity < minimum:
             raise PaperError("below_min_order_size")
-        partial = remaining > Decimal("0.0001") or (side == "BUY" and budget < number(self.c["paper_buy_amount"]))
+        partial = remaining > Decimal("0.0001") or (side == "BUY" and budget < want)
         details.update(filled_quantity=quantity, average_price=gross / quantity, gross=gross,
                        fee=total_fee, price_gap=gross / quantity - reference, execution_at=self.clock(),
                        fills=fills, orderbook_hash=book["hash"])
@@ -459,39 +531,65 @@ class PaperEngine:
     def open_positions(self):
         return [r for r in self.db.execute("SELECT * FROM paper_positions WHERE account=?", (self.name,)) if number(r["quantity"]) > 0]
 
+    def _gamma_resolutions(self, conditions):
+        found, failed = {}, False
+        for condition in conditions:
+            try:
+                info = resolution_from_gamma(self.api.market(condition), condition)
+            except PaperError:
+                failed = True
+                continue
+            if info:
+                found[condition] = info
+        return found, failed
+
     def settle(self):
         positions = self.open_positions()
         conditions = sorted({p["condition_id"] for p in positions})
-        for offset in range(0, len(conditions), 20):
-            rows = self.api.resolutions(conditions[offset:offset + 20])
-            for resolution in rows:
-                if not isinstance(resolution, dict) or resolution.get("status") != "resolved":
+        found, gamma_failed = {}, False
+        # With the activity API off, Gamma is the source that does not depend on data-api.
+        if not self.c.get("api_enabled", False):
+            found, gamma_failed = self._gamma_resolutions(conditions)
+        missing = [condition for condition in conditions if condition not in found]
+        if missing:
+            try:
+                for offset in range(0, len(missing), 20):
+                    chunk = missing[offset:offset + 20]
+                    for resolution in self.api.resolutions(chunk):
+                        parsed = normalize_resolution(resolution, chunk)
+                        if parsed:
+                            found[parsed["condition_id"]] = parsed
+            except PaperError as exc:
+                if self.c.get("api_enabled", False):
+                    fallback, fallback_failed = self._gamma_resolutions(missing)
+                    found.update(fallback)
+                    if not found or fallback_failed and not fallback:
+                        raise
+                elif gamma_failed and not found:
+                    raise PaperError(str(exc)) from None
+        for condition, resolution in found.items():
+            payouts = resolution["payouts"]
+            for position in positions:
+                if position["condition_id"] != condition:
                     continue
-                condition, payouts = resolution.get("condition_id"), resolution.get("payouts")
-                if (condition not in conditions[offset:offset + 20] or not isinstance(payouts, list) or len(payouts) != 2
-                        or not all(type(p) is int and 0 <= p <= 1000000 for p in payouts) or sum(payouts) != 1000000
-                        or not resolution.get("resolved_at")):
-                    continue
-                for position in positions:
-                    if position["condition_id"] != condition:
+                event_id = "settlement:" + position["token"]
+                with self.db:
+                    if self.db.execute("SELECT 1 FROM paper_events WHERE account=? AND event_id=?", (self.name, event_id)).fetchone():
                         continue
-                    event_id = "settlement:" + position["token"]
-                    with self.db:
-                        if self.db.execute("SELECT 1 FROM paper_events WHERE account=? AND event_id=?", (self.name, event_id)).fetchone():
-                            continue
-                        current = self.position(position["token"])
-                        quantity = number(current["quantity"])
-                        payout = number(payouts[current["outcome_index"]]) / 1000000
-                        gross = quantity * payout
-                        realized = gross - number(current["cost"])
-                        account = self.account()
-                        self.db.execute("UPDATE paper_accounts SET cash=?,realized=? WHERE name=?",
-                                        (str(number(account["cash"]) + gross), str(number(account["realized"]) + realized), self.name))
-                        self.db.execute("UPDATE paper_positions SET quantity='0',cost='0' WHERE account=? AND token=?", (self.name, current["token"]))
-                        self.db.execute("INSERT INTO paper_fills VALUES(?,?,?,?,?,?,?,?,?)",
-                                        (self.name, event_id, current["token"], "SETTLE", str(quantity), str(gross), "0", str(payout), str(realized)))
-                        self.record(event_id, None, "SETTLED", "official_final_payout", {"title": current["title"],
-                                    "filled_quantity": quantity, "average_price": payout, "resolution": resolution})
+                    current = self.position(position["token"])
+                    quantity = number(current["quantity"])
+                    payout = number(payouts[current["outcome_index"]]) / 1000000
+                    gross = quantity * payout
+                    realized = gross - number(current["cost"])
+                    account = self.account()
+                    self.db.execute("UPDATE paper_accounts SET cash=?,realized=? WHERE name=?",
+                                    (str(number(account["cash"]) + gross), str(number(account["realized"]) + realized), self.name))
+                    self.db.execute("UPDATE paper_positions SET quantity='0',cost='0' WHERE account=? AND token=?", (self.name, current["token"]))
+                    self.db.execute("INSERT INTO paper_fills VALUES(?,?,?,?,?,?,?,?,?)",
+                                    (self.name, event_id, current["token"], "SETTLE", str(quantity), str(gross), "0", str(payout), str(realized)))
+                    reason = "gamma_final_payout" if resolution.get("source") == "gamma" else "official_final_payout"
+                    self.record(event_id, None, "SETTLED", reason, {"title": current["title"],
+                                "filled_quantity": quantity, "average_price": payout, "resolution": resolution})
 
     def mark(self):
         now, account = int(self.clock()), self.account()
@@ -581,3 +679,4 @@ class PaperEngine:
             lines.append(f"跳过原因 {reason}：{count}")
         lines.append("仅为盘口快照模拟；无真实资金、挂单或签名。")
         return "\n".join(lines)
+

@@ -23,5 +23,37 @@
   "paper_signal_ttl": 60,
   "paper_quote_max_age": 15,
   "paper_min_seconds_to_end": 30,
-  "paper_mark_seconds": 60
+  "paper_mark_seconds": 60,
+  "paper_mirror_size": false,
+  "chain_enabled": true,
+  "api_enabled": false,
+  "chain_poll_seconds": 2,
+  "chain_max_span": 64,
+  "chain_max_lag": 4,
+  "chain_rpc_urls": [
+    "https://polygon-bor-rpc.publicnode.com",
+    "https://polygon.drpc.org",
+    "https://polygon.gateway.tenderly.co",
+    "https://polygon.rpc.thirdweb.com"
+  ],
+  "chain_exchanges_v1": [
+    "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",
+    "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+  ],
+  "chain_exchanges_v2": [
+    "0xE111180000d2663C0091e4f400237545B87B996B",
+    "0xe2222d279d744050d28e00520010520000310F59"
+  ],
+  "binance_enabled": false,
+  "binance_live_orders": false,
+  "binance_vendor": "predict_fun",
+  "binance_chain_id": "56",
+  "binance_collateral": "USDT",
+  "binance_per_trade_cap": "25",
+  "binance_daily_loss_cap": "100",
+  "binance_paper_cash": "1000",
+  "binance_max_price_gap": "0.02",
+  "binance_quote_max_age": 15,
+  "binance_match_tolerance": 90,
+  "binance_min_shares": "1"
 }

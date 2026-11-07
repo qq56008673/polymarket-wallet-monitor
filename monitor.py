@@ -21,6 +21,10 @@ from urllib.request import Request, urlopen
 from notifications import Channels, Dispatcher
 from reports import resolve_zone, schedule_report, time_text
 from paper import PaperEngine, PaperError, validate_config as validate_paper_config
+from chain import (
+    ChainWatcher, trade_dedupe_key, validate_chain_config,
+)
+from binance_predict import BinanceMirror, validate_config as validate_binance_config
 
 LOG = logging.getLogger("monitor")
 DEFAULT_WALLET = "0x32ed2e546b187ca15e2841edc82b22c713cf8ec3"
@@ -73,6 +77,8 @@ def load_config(path):
         "daily_report_time": "09:00",
     }
     validate_paper_config(config)
+    validate_chain_config(config)
+    validate_binance_config(config)
     if path:
         supplied = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         if not isinstance(supplied, dict) or set(supplied) - set(config):
@@ -80,6 +86,8 @@ def load_config(path):
         config.update(supplied)
     config["wallet"] = validate_wallet(config["wallet"])
     validate_paper_config(config)
+    validate_chain_config(config)
+    validate_binance_config(config)
     for key in ("poll_seconds", "positions_seconds", "overlap_seconds", "page_size",
                 "max_pages", "timeout_seconds"):
         if type(config[key]) is not int or config[key] < 1:
@@ -203,6 +211,12 @@ class Store:
         CREATE TABLE IF NOT EXISTS outbox(
           id INTEGER PRIMARY KEY, event_key TEXT UNIQUE NOT NULL,
           message TEXT NOT NULL, sent INTEGER, created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS trade_keys(
+          dedupe_key TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          activity_id TEXT,
+          papered INTEGER NOT NULL DEFAULT 0,
+          created INTEGER NOT NULL);
         """)
 
     def get(self, key):
@@ -240,12 +254,15 @@ def event_identity(row):
 
 
 class Monitor:
-    def __init__(self, config, store, api, clock=time.time, dispatcher=None, paper=None):
+    def __init__(self, config, store, api, clock=time.time, dispatcher=None, paper=None, chain=None,
+                 binance=None):
         self.c, self.store, self.api, self.clock = config, store, api, clock
         self.wallet = config["wallet"]
         self.prefix = self.wallet + ":"
         self.dispatcher = dispatcher or Dispatcher(store, config, clock=clock)
         self.paper = paper
+        self.chain = chain
+        self.binance = binance
         if store.get(self.prefix + "started") is None:
             with store.db:
                 store.set(self.prefix + "started", int(clock()))
@@ -284,15 +301,29 @@ class Monitor:
                          row.get("token_id", ""), row.get("condition_id", ""), price, size, amount, canonical(row)),
                     ).rowcount
                     if inserted and row["type"] == "TRADE" and self.matches(row):
-                        direction = "买入" if row["side"] == "BUY" else "卖出"
-                        message = (f"[新成交 {event_id[:12]}:{counts[base]}] {clean(self.c['expected_name'])} {direction}\n"
-                                   f"市场：{clean(row.get('title', ''))}\n结果：{clean(row.get('outcome', ''))}\n"
-                                   f"价格：{price} | 份额：{size} | 金额：{amount} USDC（API口径）\n"
-                                   f"成交：{time_text(timestamp, self.c['timezone'])}\n"
-                                   f"发现：{time_text(discovered, self.c['timezone'])} | 延迟：{discovered-timestamp}秒\n"
-                                   f"{market_url(row)}\n交易：{clean(row.get('transaction_hash', ''))}\n"
-                                   "公开成交提醒，不代表仍可按该价格成交。")
-                        self.store.enqueue("trade:" + event_id, message, discovered)
+                        dedupe = trade_dedupe_key(row.get("transaction_hash", ""), row.get("token_id", ""),
+                                                  row["side"], row.get("size"))
+                        existing = self.store.db.execute(
+                            "SELECT source FROM trade_keys WHERE dedupe_key=?", (dedupe,)
+                        ).fetchone()
+                        # Skip alert only when chain already announced this economic fill.
+                        if not existing or existing["source"] != "chain":
+                            if not existing:
+                                self.store.db.execute(
+                                    "INSERT INTO trade_keys(dedupe_key, source, activity_id, papered, created) "
+                                    "VALUES(?,?,?,?,?)",
+                                    (dedupe, "api", event_id, 0, discovered),
+                                )
+                            direction = "买入" if row["side"] == "BUY" else "卖出"
+                            message = (f"[新成交 {event_id[:12]}:{counts[base]}] {clean(self.c['expected_name'])} {direction}\n"
+                                       f"市场：{clean(row.get('title', ''))}\n结果：{clean(row.get('outcome', ''))}\n"
+                                       f"价格：{price} | 份额：{size} | 金额：{amount} USDC（API口径）\n"
+                                       f"成交：{time_text(timestamp, self.c['timezone'])}\n"
+                                       f"发现：{time_text(discovered, self.c['timezone'])} | 延迟：{discovered-timestamp}秒\n"
+                                       f"来源：API\n"
+                                       f"{market_url(row)}\n交易：{clean(row.get('transaction_hash', ''))}\n"
+                                       "公开成交提醒，不代表仍可按该价格成交。")
+                            self.store.enqueue("trade:" + event_id, message, discovered)
             self.store.set(self.prefix + "checkpoint", end)
 
     def matches(self, row):
@@ -343,6 +374,85 @@ class Monitor:
                     self.store.enqueue(f"position:{snap_id}:{token}", message, now)
             self.store.set(self.prefix + "positions_at", now)
 
+
+    def trade_message(self, event_id, row, source, discovered, stamp=None):
+        direction = "买入" if row["side"] == "BUY" else "卖出"
+        timestamp = row["timestamp"]
+        delay = discovered - timestamp
+        stamp = stamp or event_id[:12]
+        unit = "链上" if source == "chain" else "API"
+        return (f"[新成交 {stamp}] {clean(self.c['expected_name'])} {direction}\n"
+                f"市场：{clean(row.get('title', ''))}\n结果：{clean(row.get('outcome', ''))}\n"
+                f"价格：{row['price']} | 份额：{row['size']} | 金额：{row['usdc_size']} USDC（{unit}口径）\n"
+                f"成交：{time_text(timestamp, self.c['timezone'])}\n"
+                f"发现：{time_text(discovered, self.c['timezone'])} | 延迟：{delay}秒\n"
+                f"来源：{unit}\n"
+                f"{market_url(row)}\n交易：{clean(row.get('transaction_hash', ''))}\n"
+                "公开成交提醒，不代表仍可按该价格成交。")
+
+    def sync_chain(self):
+        if not self.chain or not self.c.get("chain_enabled", True):
+            return
+        fills, cursor = self.chain.poll()
+        discovered = int(self.clock())
+        with self.store.db:
+            for fill in fills:
+                size = str(fill["size"])
+                amount = str(fill["usdc_size"])
+                price = str(fill["price"])
+                event_id = f"chain:{fill['transaction_hash']}:{fill['log_index']}"
+                dedupe = trade_dedupe_key(fill["transaction_hash"], fill["token_id"], fill["side"], fill["size"])
+                claimed = self.store.db.execute(
+                    "INSERT OR IGNORE INTO trade_keys(dedupe_key, source, activity_id, papered, created) "
+                    "VALUES(?,?,?,?,?)",
+                    (dedupe, "chain", event_id, 0, discovered),
+                ).rowcount == 1
+                raw = {
+                    "proxy_wallet": self.wallet,
+                    "transaction_hash": fill["transaction_hash"],
+                    "timestamp": fill["timestamp"],
+                    "condition_id": fill["condition_id"],
+                    "type": "TRADE",
+                    "token_id": fill["token_id"],
+                    "side": fill["side"],
+                    "outcome_index": fill["outcome_index"],
+                    "size": float(fill["size"]),
+                    "usdc_size": float(fill["usdc_size"]),
+                    "price": float(fill["price"]),
+                    "title": fill["title"],
+                    "outcome": fill["outcome"],
+                    "event_slug": fill["event_slug"],
+                    "source": "chain",
+                    "block_number": fill["block_number"],
+                    "log_index": fill["log_index"],
+                    "exchange": fill["address"],
+                }
+                inserted = self.store.db.execute(
+                    "INSERT OR IGNORE INTO activities VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (event_id, self.wallet, fill["timestamp"], discovered, "TRADE", fill["side"],
+                     fill["token_id"], fill["condition_id"], price, size, amount, canonical(raw)),
+                ).rowcount
+                if claimed and inserted and self.matches(raw):
+                    self.store.enqueue(
+                        "trade:" + event_id,
+                        self.trade_message(event_id, raw, "chain", discovered,
+                                           stamp=f"chain:{fill['log_index']}"),
+                        discovered,
+                    )
+            if cursor is not None:
+                previous = self.store.get(self.wallet + ":chain:block")
+                if previous is None or int(cursor) >= int(previous):
+                    self.store.set(self.wallet + ":chain:block", cursor)
+                try:
+                    self.store.set(self.prefix + "chain_time", self.chain.block_timestamp(int(cursor)))
+                except Exception as exc:
+                    LOG.warning("Chain block time unavailable: %s", exc)
+        if self.binance and fills:
+            try:
+                self.binance.handle_fills(fills)
+            except Exception as exc:
+                LOG.warning("Binance quote skipped: %s", exc)
+
     def health(self, stream, error):
         key = self.prefix + stream + ":"
         now = int(self.clock())
@@ -364,27 +474,39 @@ class Monitor:
                 failures = 0
             self.store.set(key + "failures", failures)
 
-    def cycle(self):
+    def cycle(self, do_api=True):
         errors = []
         try:
-            self.sync_activity()
-        except DataError as exc:
-            errors.append(exc)
-            self.health("activity", exc)
+            self.sync_chain()
+        except Exception as exc:  # keep chain faults from stopping API sync
+            errors.append(DataError(f"chain: {exc}"))
+            self.health("chain", DataError(str(exc)))
         else:
-            self.health("activity", None)
-        last = int(self.store.get(self.prefix + "positions_at") or 0)
-        if int(self.clock()) - last >= self.c["positions_seconds"]:
+            if self.chain and self.c.get("chain_enabled", True):
+                self.health("chain", None)
+        api_on = self.c.get("api_enabled", False)
+        if do_api and api_on:
             try:
-                self.sync_positions()
+                self.sync_activity()
             except DataError as exc:
                 errors.append(exc)
-                self.health("positions", exc)
+                self.health("activity", exc)
             else:
-                self.health("positions", None)
+                self.health("activity", None)
+        if do_api and api_on:
+            last = int(self.store.get(self.prefix + "positions_at") or 0)
+            if int(self.clock()) - last >= self.c["positions_seconds"]:
+                try:
+                    self.sync_positions()
+                except DataError as exc:
+                    errors.append(exc)
+                    self.health("positions", exc)
+                else:
+                    self.health("positions", None)
         if self.paper:
             self.paper.cycle()
-        schedule_report(self.store, self.c, int(self.clock()))
+        if do_api:
+            schedule_report(self.store, self.c, int(self.clock()))
         self.dispatcher.flush()
         if errors:
             raise DataError("; ".join(str(exc) for exc in errors))
@@ -463,9 +585,11 @@ def main():
         if paper:
             paper.initialize(api)
             print(paper.summary())
-        monitor = Monitor(config, store, api, dispatcher=dispatcher, paper=paper)
+        chain = ChainWatcher(config, store) if config.get("chain_enabled", True) else None
+        binance = BinanceMirror(store, config) if config.get("binance_enabled") else None
+        monitor = Monitor(config, store, api, dispatcher=dispatcher, paper=paper, chain=chain, binance=binance)
         if args.once:
-            monitor.cycle()
+            monitor.cycle(do_api=True)
             if dispatcher.pending():
                 LOG.warning("Notifications remain pending; run continuously to retry")
             LOG.info("Read-only sync complete; historical trades are not replayed")
@@ -473,18 +597,24 @@ def main():
                 print(paper.summary())
             return 1 if dispatcher.pending() else 0
         failures = 0
+        next_api = 0.0
+        chain_sleep = int(config.get("chain_poll_seconds", 2))
         while True:
             try:
-                monitor.cycle()
+                now = time.time()
+                do_api = now >= next_api
+                monitor.cycle(do_api=do_api)
+                if do_api:
+                    next_api = now + config["poll_seconds"]
                 if failures:
                     LOG.info("Monitoring recovered after %d failed cycles", failures)
                 failures = 0
-                time.sleep(config["poll_seconds"])
+                time.sleep(chain_sleep)
             except DataError as exc:
                 failures += 1
                 if failures == 1 or failures % 10 == 0:
                     LOG.error("Sync failed (%d): %s; failed stream checkpoint retained", failures, exc)
-                time.sleep(min(300, config["poll_seconds"] * 2 ** min(failures, 5)))
+                time.sleep(min(300, chain_sleep * 2 ** min(failures, 5)))
     except KeyboardInterrupt:
         LOG.info("Stopped; progress saved")
         return 0
@@ -498,3 +628,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

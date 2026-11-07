@@ -29,9 +29,15 @@ def public_addresses(host, port, resolver=socket.getaddrinfo):
         raise DeliveryError("DNS lookup failed") from None
     if not addresses:
         raise DeliveryError("DNS lookup returned no addresses")
+    # Box egress tunnels remap public hosts to 198.18.0.0/15. Allow that only for
+    # the hardcoded Telegram API host; webhooks still require globally routable IPs.
+    allow_egress_map = host.lower() == "api.telegram.org"
     for family, _, _, _, sockaddr in addresses:
         ip = ipaddress.ip_address(sockaddr[0])
-        if family not in (socket.AF_INET, socket.AF_INET6) or not ip.is_global or ip.is_multicast:
+        in_egress = isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("198.18.0.0/15")
+        if family not in (socket.AF_INET, socket.AF_INET6) or ip.is_multicast:
+            raise DeliveryError("Non-public notification destination blocked")
+        if not ip.is_global and not (allow_egress_map and in_egress):
             raise DeliveryError("Non-public notification destination blocked")
         if isinstance(ip, ipaddress.IPv6Address) and (ip.ipv4_mapped or ip.sixtofour or ip.teredo):
             raise DeliveryError("IPv6 transition destination blocked")
@@ -234,3 +240,4 @@ class Dispatcher:
     def pending(self, event_key=None):
         return self.store.db.execute("SELECT count(*) FROM outbox WHERE sent IS NULL "
                                      "AND (? IS NULL OR event_key=?)", (event_key, event_key)).fetchone()[0]
+
